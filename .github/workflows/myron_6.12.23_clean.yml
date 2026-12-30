@@ -1,0 +1,255 @@
+name: Myron 6.12.23 clean GKI
+
+on:
+  push:
+    branches: [myron-clean]
+    paths:
+      - '.github/workflows/myron_6.12.23_clean.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: myron-clean-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/myron-clean'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      LC_ALL: C
+      GKI_SHA: 9e91eb74a201e8cee839c8db6d642ff9b8408388
+      BAKA_SHA: 5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac
+      SUSFS_SHA: a4e428a3635b8e4ab78c94f9c0e295aa9cb7ddf0
+      BBG_SHA: a5b57f15d6b597a1bd157c42330fe80020b1d628
+      TOOLCHAIN: LLVM-Clang19-r536225
+      ARCH: arm64
+      LLVM: '1'
+      LLVM_IAS: '1'
+      CROSS_COMPILE: aarch64-linux-gnu-
+      CC: clang
+      RUSTC: rustc
+      BINDGEN: bindgen
+      CCACHE_DISABLE: '1'
+      RELEASE_SUFFIX: -android16-5-ga8f88ad96df3-ab13929693-4k
+      LOCALVERSION: ''
+      SOURCE_DATE_EPOCH: '1763555880'
+      KBUILD_BUILD_TIMESTAMP: Wed Nov 19 12:38:00 UTC 2025
+      KBUILD_BUILD_USER: build-user
+      KBUILD_BUILD_HOST: build-host
+      KBUILD_BUILD_VERSION: '1'
+
+    steps:
+      - name: Prepare build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bc bison flex libssl-dev libelf-dev libdw-dev rsync
+          test -z "${LD_PRELOAD:-}"
+          cat > toolchain.sha256 <<'SUMS'
+          574ef505fa9222c24bb75a9c6592fd62ca546bd86267f73b5533ec38a239f0ea  clang-r536225.zip
+          4adf5f226cd4ac4840f454955b52b07e99a198a859efe635194e89e7c35c3f41  rust.zip
+          821babb745321981222d0cb42af5c1214e4efc908b159ae82dbd8113d978c7dd  build-tools.zip
+          SUMS
+          for asset in clang-r536225.zip rust.zip build-tools.zip; do
+            curl -fsSL --retry 3 -o "$asset" \
+              "https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/$TOOLCHAIN/$asset"
+          done
+          sha256sum -c toolchain.sha256
+          sha256sum clang-r536225.zip rust.zip build-tools.zip > measured.sha256
+          unzip -q clang-r536225.zip -d clang19
+          unzip -q rust.zip -d rust
+          unzip -q build-tools.zip
+          rm clang-r536225.zip rust.zip build-tools.zip
+          printf '%s\n' "$PWD/clang19/bin" "$PWD/build-tools/bin" "$PWD/rust/bin" >> "$GITHUB_PATH"
+          echo "LIBCLANG_PATH=$PWD/clang19/lib" >> "$GITHUB_ENV"
+
+      - name: Check out and verify the four pinned sources
+        run: |
+          set -euo pipefail
+          checkout_source() {
+            local repo=$1 dir=$2 sha=$3
+            if [[ "$dir" == common || "$dir" == sus ]]; then
+              git clone --depth=1 --revision="$sha" "https://github.com/$repo.git" "$dir"
+            else
+              # BakaSU computes the driver version from the full commit history.
+              git clone --no-checkout "https://github.com/$repo.git" "$dir"
+              git -C "$dir" checkout --detach "$sha"
+            fi
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+          }
+          checkout_source cctv18/android_gki_kernel_common common "$GKI_SHA"
+          checkout_source Baka-SU/BakaSU baka "$BAKA_SHA"
+          checkout_source cctv18/susfs4oki sus "$SUSFS_SHA"
+          checkout_source cctv18/Baseband-guard bbg "$BBG_SHA"
+
+      - name: Integrate BakaSU, Baseband Guard and SUSFS
+        run: |
+          set -euo pipefail
+          test "$(git -C baka rev-parse 'refs/tags/v1.0.0^{commit}')" = "$BAKA_SHA"
+          test "$(git -C baka describe --tags --exact-match)" = v1.0.0
+          test "$((30700 + $(git -C baka rev-list --count HEAD)))" = 35341
+          grep -Fx 'static const __u32 KERNEL_SU_UAPI_VERSION = 7;' baka/uapi/supercall.h
+          grep -Fx '#define SUSFS_VERSION "v2.4.0"' sus/kernel_patches/include/linux/susfs.h
+          cd common
+          grep -Fx 'KMI_GENERATION=5' build.config.constants
+          ln -s ../../baka/kernel drivers/kernelsu
+          printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
+          sed -i '/^endmenu$/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          grep -F '#define DEFINE_LSM(lsm)' include/linux/lsm_hooks.h
+          ln -s ../../bbg security/baseband-guard
+          printf "\nobj-\$(CONFIG_BBG) += baseband-guard/\n" >> security/Makefile
+          sed -i -e '/^endmenu$/i source "security/baseband-guard/Kconfig"' \
+            -e '/^config LSM$/,/^[[:space:]]*help$/s/,selinux,/,selinux,baseband_guard,/' security/Kconfig
+
+          cp ../sus/kernel_patches/fs/susfs.c fs/
+          cp ../sus/kernel_patches/include/linux/susfs*.h include/linux/
+          patch -p1 -F 3 --batch --forward --no-backup-if-mismatch \
+            < ../sus/kernel_patches/50_add_susfs_in_gki-android16-6.12.patch | tee ../patch.log
+          test -z "$(find . -name '*.rej' -print)"
+          awk '/^patching file / {file=$3} /with fuzz/ {print file, $0}' ../patch.log > ../fuzz.log
+          diff -u - ../fuzz.log <<'EXPECTED'
+          fs/proc/base.c Hunk #1 succeeded at 100 with fuzz 2.
+          security/selinux/hooks.c Hunk #1 succeeded at 109 with fuzz 2 (offset -1 lines).
+          EXPECTED
+
+          # Match the declaration and arguments to the pinned BakaSU implementation.
+          python3 -I - <<'PY'
+          from pathlib import Path
+          path = Path('fs/read_write.c')
+          src = path.read_text()
+          signature = 'int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)'
+          assert signature in Path('drivers/kernelsu/runtime/ksud_integration.c').read_text().splitlines()
+          for old, new in [
+              ('extern __attribute__((cold)) void ksu_handle_sys_read(unsigned int fd);', f'extern {signature};'),
+              ('ksu_handle_sys_read(fd);', 'ksu_handle_sys_read(fd, &buf, &count);'),
+          ]:
+              assert src.count(old) == 1, old
+              src = src.replace(old, new)
+          path.write_text(src)
+          PY
+
+      - name: Build Image from a fresh out directory and check final config
+        run: |
+          set -euo pipefail
+          cd common
+          test ! -e out
+          scripts/config --file arch/arm64/configs/gki_defconfig \
+            --set-str LOCALVERSION "$RELEASE_SUFFIX" -d LOCALVERSION_AUTO \
+            -e KSU -e KSU_SUSFS -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e KSU_SUSFS_ENABLE_LOG -d KSU_SUSFS_PRIORITY_UID_FILTER \
+            -d MQ_IOSCHED_ADIOS -e BBG -e TMPFS_XATTR -e TMPFS_POSIX_ACL -e RUST -m ANDROID_BINDER_IPC_RUST
+          make O=out gki_defconfig
+          cat > ../verify.py <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          config = Path('out/.config').read_text().splitlines()
+          enabled = """
+          KSU KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT
+          KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+          KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP
+          BBG BBG_BLOCK_RECOVERY TMPFS_XATTR TMPFS_POSIX_ACL HEADERS_INSTALL STACKPROTECTOR
+          STACKPROTECTOR_STRONG WERROR ARM64_4K_PAGES MODVERSIONS EXTENDED_MODVERSIONS
+          RUST TUN WIREGUARD KVM NETFILTER_XT_TARGET_TPROXY
+          """
+          disabled = """
+          KSU_SUSFS_PRIORITY_UID_FILTER KSU_TRACEPOINT_HOOK KSU_MANUAL_HOOK BBG_BLOCK_BOOT
+          LOCALVERSION_AUTO REKERNEL IP_SET MQ_IOSCHED_ADIOS
+          """
+          required = {key: 'y' for key in enabled.split()}
+          required['ANDROID_BINDER_IPC_RUST'] = 'm'
+          required['LOCALVERSION'] = '"' + os.environ['RELEASE_SUFFIX'] + '"'
+          required.update(dict.fromkeys(disabled.split(), 'n'))
+          for key, value in required.items():
+              expected = f'# CONFIG_{key} is not set' if value == 'n' else f'CONFIG_{key}={value}'
+              if expected not in config:
+                  raise SystemExit(f'Missing: {expected}')
+          lsm, = [s.split('=', 1)[1].strip('"') for s in config if s.startswith('CONFIG_LSM=')]
+          if ',selinux,baseband_guard,' not in f',{lsm},':
+              raise SystemExit(f'Unexpected LSM order: {lsm}')
+          required['LSM'] = lsm
+          # These extensions may not even have Kconfig entries on this tree.
+          blocked = r'CONFIG_(?:KPM\w*|KSU_KPM\w*|REKERNEL\w*|IP_SET\w*|NTSYNC|\w*ADIOS|\w*LZ4KD|TCP_CONG_BBR|TCP_CONG_BRUTAL)=[ym]'
+          for line in config:
+              if re.fullmatch(blocked, line):
+                  raise SystemExit(f'Unexpected extension: {line}')
+          print('Verified', len(required), 'config values and excluded extra extensions')
+          Path('../config-check.json').write_text(json.dumps(required, sort_keys=True))
+          PY
+          python3 -I ../verify.py
+          df -h .
+          # v1.0.0 guards the susfs.h include by PRIORITY_UID_FILTER alone, but
+          # SUS_PATH also calls into that header. Limit the fix to this object.
+          make -j"$(nproc)" O=out Image 'CFLAGS_manager/throne_tracker.o=-include ksu.h -include linux/susfs.h'
+          python3 -I ../verify.py
+          test -s out/drivers/kernelsu/preinit/runner.elf
+          test -s out/drivers/kernelsu/preinit/blob.o
+          grep -Fo -- '-DKSU_VERSION=35341 ' out/drivers/kernelsu/core/.init.o.cmd
+          grep -Fo -- 'v1.0.0-5a0e8dd6' out/drivers/kernelsu/core/.init.o.cmd
+          test "$(cat out/include/config/kernel.release)" = "6.12.23$RELEASE_SUFFIX"
+          mkdir ../artifacts
+          cp out/arch/arm64/boot/Image out/vmlinux.symvers out/System.map ../artifacts/
+          cp out/.config ../artifacts/config
+          cd ../artifacts
+          strings Image | grep '^Linux version [0-9]' | sort -u | tee ../banner
+
+      - name: Verify banner and record build inputs and outputs
+        run: |
+          set -euo pipefail
+          cd artifacts
+          python3 -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          env = os.environ
+          banner, = Path('../banner').read_text().splitlines()
+          expected = f"Linux version 6.12.23{env['RELEASE_SUFFIX']} (build-user@build-host) "
+          if not (banner.startswith(expected) and banner.endswith(env['KBUILD_BUILD_TIMESTAMP'])
+                  and '1970' not in banner and '-dirty' not in banner and '#1 ' in banner):
+              raise SystemExit(f'Unexpected Linux banner: {banner}')
+          files = {}
+          for name in ['Image', 'config', 'vmlinux.symvers', 'System.map']:
+              data = Path(name).read_bytes()
+              if not data:
+                  raise SystemExit(f'Empty artifact: {name}')
+              files[name] = {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+          hashes = [row.split() for row in Path('../measured.sha256').read_text().splitlines()]
+          manifest = {
+              'workflow_sha': env['GITHUB_SHA'],
+              'run': f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}",
+              'commits': {key: env[key + '_SHA'] for key in ['GKI', 'BAKA', 'SUSFS', 'BBG']},
+              'gki_commit_time': subprocess.check_output(['git', '-C', '../common', 'show', '-s', '--format=%cI', 'HEAD'], text=True).strip(),
+              'bakasu': {'release': 'v1.0.0', 'version': 35341, 'uapi': 7, 'preinit': True},
+              'susfs': 'v2.4.0',
+              'toolchain': env['TOOLCHAIN'],
+              'toolchain_sha256': {name: digest for digest, name in hashes},
+              'build': {k: env[k] for k in ['SOURCE_DATE_EPOCH', 'KBUILD_BUILD_TIMESTAMP',
+                        'KBUILD_BUILD_USER', 'KBUILD_BUILD_HOST', 'KBUILD_BUILD_VERSION', 'CCACHE_DISABLE']},
+              'linux_banner': banner,
+              'artifacts': files,
+              'verified_config': json.loads(Path('../config-check.json').read_text()),
+              'patch_fuzz': Path('../fuzz.log').read_text().splitlines(),
+          }
+          Path('build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+          PY
+
+      - name: Upload verified GKI artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: myron-6.12.23-clean-artifacts
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 1
