@@ -28,6 +28,7 @@ jobs:
       BAKA_SHA: 5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac
       SUSFS_SHA: a4e428a3635b8e4ab78c94f9c0e295aa9cb7ddf0
       BBG_SHA: a5b57f15d6b597a1bd157c42330fe80020b1d628
+      CVE_PATCH: cve-2026-43499-rtmutex-6.12.patch
       TOOLCHAIN: LLVM-Clang19-r536225
       ARCH: arm64
       LLVM: '1'
@@ -48,6 +49,14 @@ jobs:
       KBUILD_GENDWARFKSYMS_STABLE: '1'
 
     steps:
+      - name: Check out the pinned rtmutex patch from this workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: workflow
+          persist-credentials: false
+          sparse-checkout: other_patch/${{ env.CVE_PATCH }}
+          sparse-checkout-cone-mode: false
+
       - name: Prepare build tools
         run: |
           set -euo pipefail
@@ -115,6 +124,13 @@ jobs:
           cp ../sus/kernel_patches/include/linux/susfs*.h include/linux/
           patch -p1 -F 3 --batch --forward --no-backup-if-mismatch \
             < ../sus/kernel_patches/50_add_susfs_in_gki-android16-6.12.patch | tee ../patch.log
+
+          # CVE-2026-43499 is independent of the SUSFS fuzz allowance.
+          cve_patch="../workflow/other_patch/$CVE_PATCH"
+          digest=$(sha256sum "$cve_patch" | cut -d ' ' -f1)
+          test "$digest" = 2dc6572a936f1acba139ccdb6daff6cacf709fcfc36f465f9e2b59f56bd40cfc
+          patch -p1 -F 0 --batch --forward < "$cve_patch"
+          echo "CVE_PATCH_SHA256=$digest" >> "$GITHUB_ENV"
           test -z "$(find . -name '*.rej' -print)"
           awk '/^patching file / {file=$3} /with fuzz/ {print file, $0}' ../patch.log > ../fuzz.log
           diff -u - ../fuzz.log <<'EXPECTED'
@@ -245,6 +261,7 @@ jobs:
               'linux_banner': banner,
               'artifacts': files,
               'verified_config': json.loads(Path('../config-check.json').read_text()),
+              'patches': {env['CVE_PATCH']: {'sha256': env['CVE_PATCH_SHA256'], 'applied': True, 'flags': '-p1 -F0'}},
               'patch_fuzz': Path('../fuzz.log').read_text().splitlines(),
           }
           Path('build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
