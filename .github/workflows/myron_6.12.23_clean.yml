@@ -44,6 +44,8 @@ jobs:
       KBUILD_BUILD_USER: build-user
       KBUILD_BUILD_HOST: build-host
       KBUILD_BUILD_VERSION: '1'
+      # Android GKI requires gendwarfksyms --stable for KMI symbol versions.
+      KBUILD_GENDWARFKSYMS_STABLE: '1'
 
     steps:
       - name: Prepare build tools
@@ -159,7 +161,7 @@ jobs:
           KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
           KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP
           BBG BBG_BLOCK_RECOVERY TMPFS_XATTR TMPFS_POSIX_ACL HEADERS_INSTALL STACKPROTECTOR
-          STACKPROTECTOR_STRONG WERROR ARM64_4K_PAGES MODVERSIONS EXTENDED_MODVERSIONS
+          STACKPROTECTOR_STRONG WERROR ARM64_4K_PAGES GENDWARFKSYMS MODVERSIONS EXTENDED_MODVERSIONS
           RUST TUN WIREGUARD KVM NETFILTER_XT_TARGET_TPROXY
           """
           disabled = """
@@ -197,6 +199,8 @@ jobs:
           grep -Fo -- '-DKSU_VERSION=35341 ' out/drivers/kernelsu/core/.init.o.cmd
           grep -Fo -- 'v1.0.0-5a0e8dd6' out/drivers/kernelsu/core/.init.o.cmd
           test "$(cat out/include/config/kernel.release)" = "6.12.23$RELEASE_SUFFIX"
+          awk '$2 == "module_layout" { print; count++; if ($1 != "0xe976b219") exit 1 }
+               END { if (count != 1) exit 1 }' out/vmlinux.symvers
           mkdir ../artifacts
           cp out/arch/arm64/boot/Image out/vmlinux.symvers out/System.map ../artifacts/
           cp out/.config ../artifacts/config
@@ -237,7 +241,7 @@ jobs:
               'toolchain': env['TOOLCHAIN'],
               'toolchain_sha256': {name: digest for digest, name in hashes},
               'build': {k: env[k] for k in ['SOURCE_DATE_EPOCH', 'KBUILD_BUILD_TIMESTAMP',
-                        'KBUILD_BUILD_USER', 'KBUILD_BUILD_HOST', 'KBUILD_BUILD_VERSION', 'CCACHE_DISABLE']},
+                        'KBUILD_BUILD_USER', 'KBUILD_BUILD_HOST', 'KBUILD_BUILD_VERSION', 'KBUILD_GENDWARFKSYMS_STABLE', 'CCACHE_DISABLE']},
               'linux_banner': banner,
               'artifacts': files,
               'verified_config': json.loads(Path('../config-check.json').read_text()),
